@@ -1,6 +1,6 @@
 ---
 name: hzero-release-i18n-agent
-description: Release HZero/JIPaaS frontend packages from chat requests, including shorthand such as "发布 package-name@1.2.3", release-branch resolution, package version updates, package-scoped multilingual origin snapshots, database-backed multilingual diff Excel export, seed-data workbook upsert, and frontend release commit/push. Use when an agent needs to initialize local release settings, prepare a release dry-run, publish a configured frontend package, export release multilingual differences, or synchronize prompt changes to backend seed data.
+description: Release HZero/JIPaaS frontend packages from chat requests, including shorthand such as "发布 package-name@1.2.3", frontend and version-matched seed-data branch resolution, package version updates, package-scoped multilingual origin snapshots, database-backed multilingual diff Excel export, seed-data workbook upsert, and frontend release commit/push. Use when an agent needs to initialize local release settings, prepare a release dry-run, publish a configured frontend package, export release multilingual differences, or synchronize prompt changes to backend seed data.
 ---
 
 # HZero Release I18n Agent
@@ -10,20 +10,21 @@ Use this skill for a configured HZero/JIPaaS frontend package release. The skill
 ## Required Workflow
 
 1. Parse a request such as `发布 package-name@1.2.3` into package and target version.
-2. Read the private local config and resolve the project, package directory, release branch, optional versioned workspace, source scan options, and seed workbook.
-3. Inspect repository branch and dirty state. Do not trust the current `package.json` version when the configured release branch differs.
-4. Run a dry-run and show the planned branch switch, pull, multilingual extraction, version update, publish, commit, and push.
+2. Read the private local config and resolve the project, package directory, frontend release branch, optional versioned workspace, source scan options, seed-data repository branch, and seed workbook.
+3. Inspect both repository branches and dirty states. Do not trust the current `package.json` version when the configured frontend release branch differs.
+4. Run a dry-run and show the planned frontend and seed-data branch switches, pulls, multilingual extraction, version update, publish, commit, and push.
 5. Wait for explicit user confirmation before any side effect. A dry-run is never release authorization.
-6. In execution mode, switch to the expected branch and pull from the repository root before extraction or publishing.
-7. Extract multilingual differences before publishing. Use source code only as the current-key/change detector, query the database for final text, update the package-scoped `locales/origin.txt`, and upsert the configured seed workbook.
+6. In execution mode, switch and pull both the frontend repository and the seed-data repository from their respective roots before extraction or publishing. A frontend version such as `1.12.4-beta.4` maps to seed branch `1.12.RELEASE` by default.
+7. Extract multilingual differences before publishing. Use source code only as the current-key/change detector, query the database for final text, update the package-scoped `locales/origin.txt`, and upsert the configured seed workbook only after its expected branch is prepared.
 8. When extraction succeeds, update the package `version`, publish from the package directory, then commit and push only the frontend release repository files.
-9. Report generated Excel path, origin snapshot path, seed workbook result, version change, publish result, commit hash, and push result.
+9. Report the prepared seed-data branch, generated Excel path, origin snapshot path, seed workbook result, version change, publish result, commit hash, and push result.
 
 ## Safety Rules
 
 - Default to dry-run. Never invent a target version.
-- Require explicit confirmation in the current conversation before `git checkout`, `git pull`, package publishing, `git commit`, `git push`, or merge-request actions.
+- Require explicit confirmation in the current conversation before `git checkout` or `git pull` in either repository, package publishing, `git commit`, `git push`, or merge-request actions.
 - Run all Git operations from the resolved repository root. Run the publish command only from the target package directory.
+- Refuse execution when the seed-data repository already has tracked changes. The user must review, commit, or revert them before another release can update the workbook.
 - Treat commit and push as part of confirmed release execution after successful publish. Do not add a second confirmation checkpoint unless the user asks.
 - Do not run `npm whoami`, registry checks, or login commands before publishing. Assume local login already exists. Only inspect `npm whoami` after a publish failure.
 - Multilingual extraction must finish before publishing. Zero changed keys is successful and must not block publishing.
@@ -99,6 +100,8 @@ node "$SKILL_DIR/scripts/release-i18n-agent.mjs" \
   --allow-push
 ```
 
+The `--allow-branch-switch` and `--allow-pull` confirmations cover both the frontend and seed-data repositories shown in the dry-run.
+
 Use `--skip-publish` only when the user explicitly states that publication was already completed or intentionally skipped. The script still requires all applicable execution flags for branch, pull, commit, and push.
 
 ## Config Model
@@ -111,7 +114,9 @@ Use `projects -> packages` for reusable configuration:
 - `branchOverrides` or `branchRules`: configure only version-to-branch exceptions.
 - `packages.<package>.packageDir`: package directory relative to the resolved repository root.
 - `packages.<package>.extract.reservedKeys`: package-owned multilingual key prefixes.
-- `seedData.repoRoot` and `seedData.workbook`: local backend seed-data workbook to update.
+- `seedData.repoRoot` and `seedData.workbook`: local backend seed-data repository and workbook to update.
+- `seedData.branchPattern`: seed-data branch pattern. The default maps `1.12.4-beta.4` to `1.12.RELEASE` with `{major}.{minor}.RELEASE`.
+- `seedData.branchOverrides` or `seedData.branchRules`: configure only seed-data version-to-branch exceptions.
 
 When a package key appears in exactly one configured project, `--target package@version` resolves that project automatically. If it appears in multiple projects, require `--project`.
 

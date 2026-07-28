@@ -22,7 +22,8 @@
       "branchPattern": "v{major}.{minor}.x",
       "publishCommand": "yarn transpile && npm publish",
       "seedData": {
-        "repoRoot": "/absolute/path/to/backend-seed-data"
+        "repoRoot": "/absolute/path/to/backend-seed-data",
+        "branchPattern": "{major}.{minor}.RELEASE"
       },
       "packages": {
         "frontend-package": {

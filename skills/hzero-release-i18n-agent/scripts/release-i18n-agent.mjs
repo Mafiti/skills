@@ -21,6 +21,7 @@ const SKILL_REQUIRE = createRequire(path.join(SKILL_ROOT, 'package.json'));
 const DEFAULT_DB_BATCH_SIZE = 300;
 const DEFAULT_PROFILE_NAME = 'default';
 const DEFAULT_RELEASE_BRANCH_PATTERN = 'v{major}.{minor}.x';
+const DEFAULT_SEED_BRANCH_PATTERN = '{major}.{minor}.RELEASE';
 const DEFAULT_PUBLISH_COMMAND = 'yarn transpile && npm publish';
 const SOURCE_EXTENSIONS = ['.js', '.jsx', '.ts', '.tsx'];
 const DETECT_REGEXP = /(intl|IntlUtils)\s*\.\s*(get\s*\(\s*["'`]([\w.-]+)["'`][\s\S]*?\)\s*\.\s*(defaultMessage|d)\s*\(\s*[`"']([\s\S]+?)[`"']|getHTML*\s*\(\s*["'`]([\w.-]+)["'`][\s\S]*?\)\s*\.\s*(defaultMessage|d)\s*\(\s*(["'`<][\s\S]+?["'`>]))[\s*,]*\)/gm;
@@ -92,13 +93,13 @@ Required:
 
 Execution controls:
   --execute                Write version and run allowed commands.
-  --allow-branch-switch    Allow checkout to the inferred or configured release branch.
-  --allow-pull             Allow git pull --ff-only from the repository root on the release branch.
+  --allow-branch-switch    Allow checkout to the inferred or configured frontend and seed-data branches.
+  --allow-pull             Allow git pull --ff-only from the frontend and seed-data repository roots.
   --allow-publish          Allow running the publish command.
   --allow-commit           Allow creating a local git commit.
   --allow-push             Allow pushing the release commit after publish succeeds.
-  --skip-branch            Do not checkout the release branch.
-  --skip-pull              Do not pull the release branch.
+  --skip-branch            Do not checkout the frontend release branch. Seed-data branch mapping remains enforced.
+  --skip-pull              Do not pull the frontend or seed-data release branches.
   --skip-publish           Treat publish as already done or intentionally skipped.
   --skip-extract           Do not run intl extraction.
   --skip-commit            Do not create a git commit.
@@ -617,10 +618,67 @@ function resolveConfiguredTarget(args, rawConfig) {
   };
 }
 
-function resolveSeedDataConfig({ packageConfig, projectConfig, rootConfig }) {
+function resolveSeedDataBranch({ version, seedConfigs, projectKey, packageKey }) {
+  const hasExplicitBranchConfig = seedConfigs.some((config) => (
+    config?.branch
+    || config?.releaseBranch
+    || config?.branchPattern
+    || config?.releaseBranchPattern
+    || config?.branchOverrides
+    || config?.branches
+    || config?.branchRules
+  ));
+  const hasSeparateRepo = seedConfigs.some((config) => config?.repoRoot);
+  if (!hasSeparateRepo && !hasExplicitBranchConfig) {
+    return { branch: '', source: '' };
+  }
+
+  const versionParts = parseVersionParts(version);
+  if (!versionParts) {
+    return { branch: '', source: '' };
+  }
+
+  const context = buildVersionContext(version, {
+    projectKey: projectKey || '',
+    packageKey: packageKey || '',
+  });
+  const override = resolveBranchOverride(version, seedConfigs, context);
+  if (override) {
+    return {
+      branch: override.branch,
+      source: `seedData.${override.source}`,
+    };
+  }
+
+  const configuredBranch = firstDefined(...seedConfigs.map((config) => (
+    firstDefined(config?.releaseBranch, config?.branch)
+  )));
+  if (configuredBranch) {
+    return {
+      branch: renderTemplate(configuredBranch, context),
+      source: 'seedData.configuredBranch',
+    };
+  }
+
+  const pattern = firstDefined(
+    ...seedConfigs.map((config) => (
+      firstDefined(config?.releaseBranchPattern, config?.branchPattern)
+    )),
+    DEFAULT_SEED_BRANCH_PATTERN,
+  );
+  return {
+    branch: renderTemplate(pattern, context),
+    source: pattern === DEFAULT_SEED_BRANCH_PATTERN
+      ? 'seedData.defaultPattern'
+      : 'seedData.configuredPattern',
+  };
+}
+
+function resolveSeedDataConfig({ packageConfig, projectConfig, rootConfig, version, projectKey, packageKey }) {
   const rootSeedData = rootConfig?.defaults?.seedData || {};
   const projectSeedData = projectConfig?.seedData || {};
   const packageSeedData = packageConfig?.seedData || {};
+  const seedConfigs = [packageSeedData, projectSeedData, rootSeedData];
   const enabled = firstDefined(packageSeedData.enabled, projectSeedData.enabled, rootSeedData.enabled, true);
   const workbook = firstDefined(
     packageSeedData.workbook,
@@ -638,10 +696,19 @@ function resolveSeedDataConfig({ packageConfig, projectConfig, rootConfig }) {
     return undefined;
   }
 
+  const branch = resolveSeedDataBranch({
+    version,
+    seedConfigs,
+    projectKey,
+    packageKey,
+  });
+
   return {
     enabled: true,
     repoRoot: firstDefined(packageSeedData.repoRoot, projectSeedData.repoRoot, rootSeedData.repoRoot),
     workbook,
+    branch: branch.branch,
+    branchSource: branch.source,
     worksheet: firstDefined(
       packageSeedData.worksheet,
       packageSeedData.sheetName,
@@ -708,6 +775,9 @@ function resolveReleaseArgs(args) {
       packageConfig: target.packageConfig,
       projectConfig: target.projectConfig,
       rootConfig: rawConfig,
+      version: args.version,
+      projectKey: target.projectKey,
+      packageKey: target.packageKey,
     }),
   };
 }
@@ -964,7 +1034,7 @@ function findExtractTarget({ repoRoot, packageDir, extractCwd }) {
   return { cwd: repoRoot, source: 'repo-root' };
 }
 
-function buildSeedDataPlan(seedData, repoRoot) {
+function buildSeedDataPlan(seedData, repoRoot, args) {
   if (!seedData?.enabled || !seedData.workbook) {
     return undefined;
   }
@@ -972,13 +1042,36 @@ function buildSeedDataPlan(seedData, repoRoot) {
   const seedRepoRoot = seedData.repoRoot ? toAbsolutePath(seedData.repoRoot, repoRoot) : repoRoot;
   const workbookPath = toAbsolutePath(seedData.workbook, seedRepoRoot);
   assertDirectory(seedRepoRoot, 'Seed data repository root');
-  assertFile(workbookPath, 'Seed data workbook');
+  const gitRepository = runCommandCapture('git rev-parse --show-toplevel', seedRepoRoot);
+  if (gitRepository.status !== 0) {
+    throw new Error(`Seed data repository root is not a git repository: ${seedRepoRoot}`);
+  }
+
+  const branch = seedData.branch
+    ? buildBranchPlan(seedRepoRoot, {
+      releaseBranch: seedData.branch,
+      releaseBranchSource: seedData.branchSource,
+      allowBranchSwitch: args.allowBranchSwitch,
+      allowPull: args.allowPull,
+      skipBranch: false,
+      skipPull: args.skipPull,
+    })
+    : undefined;
+  if (!branch?.enabled) {
+    assertFile(workbookPath, 'Seed data workbook');
+  }
+  const gitStatusBefore = runCommandCapture('git status --short --untracked-files=no', seedRepoRoot);
+  if (gitStatusBefore.status !== 0) {
+    throw new Error(`Unable to inspect seed data repository status: ${seedRepoRoot}`);
+  }
 
   return {
     enabled: true,
     repoRoot: seedRepoRoot,
     workbookPath,
     workbook: isInsideDirectory(workbookPath, seedRepoRoot) ? path.relative(seedRepoRoot, workbookPath) : workbookPath,
+    branch,
+    gitStatusBefore,
     worksheet: seedData.worksheet || DEFAULT_SEED_WORKSHEET_NAME,
     mode: 'upsert',
     uniqueKey: [
@@ -2106,7 +2199,7 @@ function buildPlan(args) {
     packageName: packageJson.name,
     branchName: branchPlan.target,
   });
-  const seedData = !params.skipExtract ? buildSeedDataPlan(params.seedData, repoRoot) : undefined;
+  const seedData = !params.skipExtract ? buildSeedDataPlan(params.seedData, repoRoot, params) : undefined;
   const defaultCommitFiles = [packageJsonPath];
   if (!params.skipExtract && isInsideDirectory(i18nState.originPath, repoRoot)) {
     defaultCommitFiles.push(i18nState.originPath);
@@ -2138,6 +2231,7 @@ function buildPlan(args) {
         uniqueKey: seedData.uniqueKey,
         writeColumns: seedData.writeColumns,
         autoCommit: seedData.autoCommit,
+        branch: seedData.branch,
       } : undefined,
     },
     version: {
@@ -2205,6 +2299,15 @@ function validateExecution(plan) {
   if (plan.commands.branch.pull.enabled && !plan.commands.branch.pull.allowed) {
     throw new Error('Git pull is enabled but not allowed. Add --allow-pull or --skip-pull.');
   }
+  if (plan.seedData?.branch?.enabled && !plan.seedData.branch.allowed) {
+    throw new Error('Seed data branch switch is needed but not allowed. Add --allow-branch-switch.');
+  }
+  if (plan.seedData?.branch?.pull.enabled && !plan.seedData.branch.pull.allowed) {
+    throw new Error('Seed data git pull is enabled but not allowed. Add --allow-pull or --skip-pull.');
+  }
+  if (plan.commands.extract.enabled && plan.seedData?.gitStatusBefore?.stdout) {
+    throw new Error(`Seed data repository has tracked changes and cannot be updated safely: ${plan.seedData.repoRoot}\n${plan.seedData.gitStatusBefore.stdout}`);
+  }
   if (plan.commands.publish.enabled && !plan.commands.publish.allowed) {
     throw new Error('Publish is enabled but not allowed. Add --allow-publish or --skip-publish.');
   }
@@ -2234,6 +2337,10 @@ function printPlan(plan) {
 - origin: ${plan.commands.extract.enabled ? plan.i18nState.originPath : 'skipped'}
 - origin source: ${plan.commands.extract.enabled ? (plan.i18nState.originFallbackPath || plan.i18nState.originPath) : 'skipped'}
 - excel: ${plan.commands.extract.enabled ? `${plan.i18nState.excelPath} (generated only when diff exists)` : 'skipped'}
+- seed repo root: ${plan.seedData ? plan.seedData.repoRoot : 'skipped'}
+- seed branch: ${plan.seedData?.branch?.target ? `${plan.seedData.branch.current || '(detached)'} -> ${plan.seedData.branch.target} (${plan.seedData.branch.source})` : 'not configured'}
+- seed pull: ${plan.seedData?.branch?.pull.enabled ? `${plan.seedData.branch.pull.command} (cwd: ${plan.seedData.branch.pull.cwd})` : 'skipped'}
+- seed tracked state: ${plan.seedData ? (plan.seedData.gitStatusBefore.stdout ? 'dirty (execution will stop before changes)' : 'clean') : 'skipped'}
 - seed workbook: ${plan.seedData ? `${plan.seedData.workbookPath} (upsert when diff exists; not auto-committed)` : 'skipped'}
 - seed upsert key: ${plan.seedData ? plan.seedData.uniqueKey.join(', ') : 'skipped'}
 - seed write columns: ${plan.seedData ? plan.seedData.writeColumns.join(', ') : 'skipped'}
@@ -2250,6 +2357,15 @@ async function executePlan(plan) {
   }
   if (plan.commands.branch.pull.enabled) {
     runCommand(plan.commands.branch.pull.command, plan.repoRoot);
+  }
+  if (plan.seedData?.branch?.enabled) {
+    runCommand(`git checkout ${JSON.stringify(plan.seedData.branch.target)}`, plan.seedData.repoRoot);
+  }
+  if (plan.seedData?.branch?.pull.enabled) {
+    runCommand(plan.seedData.branch.pull.command, plan.seedData.repoRoot);
+  }
+  if (plan.seedData) {
+    assertFile(plan.seedData.workbookPath, 'Seed data workbook');
   }
 
   let extractionResult = { outputs: [], diffSummary: undefined };
