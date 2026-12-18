@@ -9,15 +9,15 @@ Use this skill for a configured HZero/JIPaaS frontend package release. The skill
 
 ## Required Workflow
 
-1. Parse a request such as `发布 package-name@1.2.3` into package and target version.
+1. Use the user-visible request text, including visible link labels, to determine the release target. Ignore auto-generated link destinations such as mailto addresses. Ask for clarification if the visible target is ambiguous. Parse a request such as `发布 package-name@1.2.3` into package and target version.
 2. Read the private local config and resolve the project, package directory, frontend release branch, optional versioned workspace, source scan options, seed-data repository branch, and seed workbook.
 3. Inspect both repository branches and dirty states. Do not trust the current `package.json` version when the configured frontend release branch differs.
 4. Run a dry-run and show the planned frontend and seed-data branch switches, pulls, multilingual extraction, version update, publish, commit, and push.
-5. Wait for explicit user confirmation before any side effect. A dry-run is never release authorization.
+5. After showing the dry-run plan, prefer the host's interactive confirmation dialog when available. Show the exact package and version and offer explicit confirm and cancel choices. If the dialog is unavailable, ask in chat. Wait for explicit user confirmation before any release side effect. A dry-run, dismissal, or silence never authorizes release.
 6. In execution mode, switch and pull both the frontend repository and the seed-data repository from their respective roots before extraction or publishing. A frontend version such as `1.12.4-beta.4` maps to seed branch `1.12.RELEASE` by default.
 7. Extract multilingual differences before publishing. Use source code only as the current-key/change detector, query the database for final text, update the package-scoped `locales/origin.txt`, and upsert the configured seed workbook only after its expected branch is prepared.
 8. When extraction succeeds, update the package `version`, publish from the package directory, then commit and push only the frontend release repository files.
-9. Report the prepared seed-data branch, generated Excel path, origin snapshot path, seed workbook result, version change, publish result, commit hash, and push result.
+9. When execution ends, give a final reply in the same turn. Lead with the package, target version, and publish outcome, then report the version change, seed-data branch, generated Excel path, origin snapshot path, seed workbook result, commit hash, and push result as applicable. If a step fails, identify it and distinguish completed, failed, and skipped steps. Report build errors even if publishing succeeds.
 
 ## Safety Rules
 
